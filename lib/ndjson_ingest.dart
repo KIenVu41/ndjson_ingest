@@ -97,7 +97,9 @@ final class NdjsonImportException implements Exception {
 
 /// Imports an immutable local NDJSON file into an existing SQLite table.
 ///
-/// [columns] maps top-level JSON keys to SQLite column names. Mapped values
+/// [columns] maps top-level JSON keys to SQLite column names. [columnPaths]
+/// maps destination columns to nonempty paths of string keys and nonnegative
+/// array indices. At least one mapping is required. Mapped values
 /// must be strings, numbers, booleans, or null. Booleans are bound as 0 or 1.
 /// Every mapped key must exist in each row. SQLite enforces table constraints.
 ///
@@ -134,6 +136,7 @@ Future<ImportProgress> importNdjson({
   required String jobId,
   required String table,
   required Map<String, String> columns,
+  Map<String, List<Object>> columnPaths = const {},
   String mappingVersion = '1',
   int? maxBatches,
   int batchRows = _batchRows,
@@ -149,13 +152,24 @@ Future<ImportProgress> importNdjson({
   if (maxBatches != null && maxBatches < 1) {
     throw ArgumentError('maxBatches must be positive.');
   }
-  if (columns.isEmpty || mappingVersion.trim().isEmpty) {
-    throw ArgumentError('Provide columns and a nonblank mappingVersion.');
+  if ((columns.isEmpty && columnPaths.isEmpty) ||
+      mappingVersion.trim().isEmpty) {
+    throw ArgumentError('Provide a mapping and a nonblank mappingVersion.');
   }
-  final mapping = Map<String, String>.of(columns);
+  final mappings = <(String, List<Object>)>[
+    for (final entry in columns.entries) (entry.value, [entry.key]),
+    for (final entry in columnPaths.entries)
+      (entry.key, List<Object>.of(entry.value)),
+  ];
+  for (final (_, path) in mappings) {
+    if (path.isEmpty ||
+        path.any((part) => part is! String && (part is! int || part < 0))) {
+      throw ArgumentError('Paths require string keys or nonnegative indices.');
+    }
+  }
   _identifier(table);
   final destinations = <String>{};
-  for (final column in mapping.values) {
+  for (final (column, _) in mappings) {
     _identifier(column);
     if (!destinations.add(column.toLowerCase())) {
       throw ArgumentError('Destination columns must be distinct.');
@@ -165,6 +179,16 @@ Future<ImportProgress> importNdjson({
   if (tableName == 'ndjson_import_jobs' || tableName.startsWith('sqlite_')) {
     throw ArgumentError('The destination table name is reserved.');
   }
+  // Keep the original digest for jobs created with top-level mappings only.
+  final mappingDigest = columnPaths.isEmpty
+      ? _mappingDigest(table, columns, mappingVersion)
+      : _digest([
+          table,
+          mappingVersion,
+          for (final (column, path)
+              in mappings.toList()..sort((a, b) => a.$1.compareTo(b.$1)))
+            [column, path],
+        ]);
   return _observeImport(
     onProgress,
     cancellationToken,
@@ -173,8 +197,8 @@ Future<ImportProgress> importNdjson({
       databasePath,
       jobId,
       table,
-      mapping,
-      mappingVersion,
+      mappings,
+      mappingDigest,
       maxBatches,
       batchRows,
       maxBatchBytes,
@@ -237,8 +261,8 @@ Future<ImportProgress> _startImport(
   String databasePath,
   String jobId,
   String table,
-  Map<String, String> columns,
-  String mappingVersion,
+  List<(String, List<Object>)> mappings,
+  String mappingDigest,
   int? maxBatches,
   int batchRows,
   int maxBatchBytes,
@@ -253,8 +277,8 @@ Future<ImportProgress> _startImport(
       databasePath,
       jobId,
       table,
-      columns,
-      mappingVersion,
+      mappings,
+      mappingDigest,
       maxBatches,
       batchRows,
       maxBatchBytes,
@@ -306,16 +330,19 @@ String _mappingDigest(
     version,
     {for (final key in keys) key: columns[key]},
   ];
-  return sha256.convert(utf8.encode(jsonEncode(config))).toString();
+  return _digest(config);
 }
+
+String _digest(Object config) =>
+    sha256.convert(utf8.encode(jsonEncode(config))).toString();
 
 Future<ImportProgress> _import(
   String sourcePath,
   String databasePath,
   String jobId,
   String table,
-  Map<String, String> columns,
-  String mappingVersion,
+  List<(String, List<Object>)> mappings,
+  String mappingDigest,
   int? maxBatches,
   int batchRows,
   int maxBatchBytes,
@@ -335,13 +362,12 @@ Future<ImportProgress> _import(
       : _cancellableHashInput(file, cancellationPort);
   final digest = (await sha256.bind(hashInput).single).toString();
   if (cancellationPort != null) await _cancellationPoint(cancellationPort);
-  final mappingDigest = _mappingDigest(table, columns, mappingVersion);
   final database = sqlite3.open(databasePath, mode: OpenMode.readWrite);
   try {
     database.execute('PRAGMA busy_timeout = 5000');
     database.execute('PRAGMA foreign_keys = ON');
-    final fields = columns.values.map(_identifier).join(', ');
-    final parameters = List.filled(columns.length, '?').join(', ');
+    final fields = mappings.map((entry) => _identifier(entry.$1)).join(', ');
+    final parameters = List.filled(mappings.length, '?').join(', ');
     final insert = database.prepare(
       'INSERT INTO ${_identifier(table)} ($fields) VALUES ($parameters)',
     );
@@ -438,7 +464,7 @@ Future<ImportProgress> _import(
           file,
           offset,
           rows + 1,
-          columns.keys,
+          mappings.map((entry) => entry.$2).toList(),
           maxLineBytes,
           cancellationPort == null ? null : checkCancellation,
         )) {
@@ -525,7 +551,7 @@ Stream<_Line> _readLines(
   File file,
   int offset,
   int lineNumber,
-  Iterable<String> keys,
+  List<List<Object>> paths,
   int maxLineBytes,
   Future<void> Function()? checkCancellation,
 ) async* {
@@ -539,7 +565,7 @@ Stream<_Line> _readLines(
       _append(line, chunk, start, end, lineNumber, lineStart, maxLineBytes);
       final nextOffset = lineStart + line.length + 1;
       yield (
-        values: _decodeRow(line.takeBytes(), lineNumber, lineStart, keys),
+        values: _decodeRow(line.takeBytes(), lineNumber, lineStart, paths),
         offset: lineStart,
         nextOffset: nextOffset,
       );
@@ -614,7 +640,7 @@ List<Object?> _decodeRow(
   Uint8List bytes,
   int lineNumber,
   int offset,
-  Iterable<String> keys,
+  List<List<Object>> paths,
 ) {
   final content = bytes.isNotEmpty && bytes.last == 0x0d
       ? Uint8List.sublistView(bytes, 0, bytes.length - 1)
@@ -638,15 +664,24 @@ List<Object?> _decodeRow(
     );
   }
   final values = <Object?>[];
-  for (final key in keys) {
-    if (!value.containsKey(key)) {
-      throw NdjsonImportException._(
-        code: NdjsonImportErrorCode.missingMappedKey,
-        line: lineNumber,
-        byteOffset: offset,
-      );
+  for (final path in paths) {
+    Object? field = value;
+    for (final part in path) {
+      final container = field;
+      if (part is String &&
+          container is Map<String, dynamic> &&
+          container.containsKey(part)) {
+        field = container[part];
+      } else if (part is int && container is List && part < container.length) {
+        field = container[part];
+      } else {
+        throw NdjsonImportException._(
+          code: NdjsonImportErrorCode.missingMappedKey,
+          line: lineNumber,
+          byteOffset: offset,
+        );
+      }
     }
-    final field = value[key];
     values.add(switch (field) {
       bool flag => flag ? 1 : 0,
       String() || num() || null => field,

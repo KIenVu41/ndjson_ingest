@@ -22,7 +22,10 @@ void main() {
       await source.writeAsString(
         [
           for (var id = 0; id < 501; id++)
-            '${jsonEncode({'id': id, 'name': 'Cà phê $id'})}${id.isEven ? '\n' : '\r\n'}',
+            '${jsonEncode({
+              'id': id,
+              'product': {'name': 'Cà phê $id'},
+            })}${id.isEven ? '\n' : '\r\n'}',
         ].join(),
       );
       final database = sqlite3.open(target);
@@ -44,7 +47,10 @@ void main() {
         databasePath: target,
         jobId: 'mobile',
         table: 'inventory',
-        columns: const {'id': 'id', 'name': 'name'},
+        columns: const {'id': 'id'},
+        columnPaths: const {
+          'name': ['product', 'name'],
+        },
         maxBatches: maxBatches,
         cancellationToken: cancellationToken,
         onProgress: (progress) {
@@ -91,7 +97,10 @@ void main() {
           databasePath: target,
           jobId: 'mobile',
           table: 'inventory',
-          columns: const {'id': 'id', 'name': 'name'},
+          columns: const {'id': 'id'},
+          columnPaths: const {
+            'name': ['product', 'name'],
+          },
           onProgress: (_) => throw observerFailure,
         ),
         throwsA(same(observerFailure)),
