@@ -1,3 +1,8 @@
+## 0.5.0
+
+- Add columnPaths to import nested object fields and array elements into SQLite.
+- Preserve checkpoints for existing top-level mappings.
+
 ## 0.4.0
 
 - Add a single-use `ImportCancellationToken` for cooperative stopping.

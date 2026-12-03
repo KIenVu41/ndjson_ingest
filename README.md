@@ -25,7 +25,7 @@ application schema.
 
 ## Supported environments
 
-| Environment | Support in 0.4.0 | Verification |
+| Environment | Support in 0.5.0 | Verification |
 | --- | --- | --- |
 | Dart VM on Linux | Supported | Ubuntu CI on Dart 3.10.0 and 3.13.4 |
 | Dart VM on macOS | Supported | Local macOS arm64 checks; macOS CI configured on Dart 3.13.4 |
@@ -182,7 +182,10 @@ Future<void> main() async {
     final databasePath = '${directory.path}/inventory.sqlite';
     final rows = List.generate(
       501,
-      (index) => jsonEncode({'sku': 'SKU-$index', 'title': 'Item $index'}),
+      (index) => jsonEncode({
+        'sku': 'SKU-$index',
+        'product': {'title': 'Item $index'},
+      }),
     );
     await source.writeAsString('${rows.join('\n')}\n');
 
@@ -206,7 +209,10 @@ Future<void> main() async {
       databasePath: databasePath,
       jobId: 'inventory-v1',
       table: 'inventory',
-      columns: const {'sku': 'item_id', 'title': 'label'},
+      columns: const {'sku': 'item_id'},
+      columnPaths: const {
+        'label': ['product', 'title'],
+      },
       maxBatches: maxBatches,
       cancellationToken: cancellationToken,
       onProgress: (progress) {
@@ -268,6 +274,37 @@ source bytes, not decoded object memory or SQLite's total memory usage. A
 single row larger than this limit fails with `rowExceedsBatchLimit`. You may
 change these limits when resuming. An error discards the pending batch while
 preserving previously committed batches and their checkpoint.
+
+## Map nested values
+
+For a row such as `{"id":42,"product":{"name":"Coffee"},"prices":[{"amount":65000}]}`,
+combine top-level keys with paths. Create the destination table first.
+
+```dart
+await importNdjson(
+  sourcePath: sourcePath,
+  databasePath: databasePath,
+  jobId: 'catalog-v2',
+  table: 'products',
+  columns: const {'id': 'id'},
+  columnPaths: const {
+    'name': ['product', 'name'],
+    'price': ['prices', 0, 'amount'],
+  },
+);
+```
+
+`columnPaths` maps destination column names to paths. Strings are literal keys
+(`['a.b']` is a single key) and nonnegative integers are zero-based indices.
+Use `columns: const {}` for path-only mappings. Destination names must be
+distinct across both maps, ignoring case. A final null binds SQL NULL.
+Missing keys, wrong container types and out-of-range indices report
+`missingMappedKey` with the source line and byte offset. A final object or array
+reports `unsupportedValue`. Each source line still produces one row.
+
+Resume with the same mapping and source. Adding or changing paths for an
+existing top-level job requires a new job ID. Existing top-level jobs can
+resume with the same mapping after upgrading.
 
 ## Progress notifications
 
@@ -404,7 +441,7 @@ try {
 | --- | --- |
 | `invalidJson` | Invalid UTF-8, JSON, blank line, or embedded raw CR |
 | `expectedObject` | JSON root is not an object |
-| `missingMappedKey` | A configured JSON key is absent |
+| `missingMappedKey` | A mapped key or path cannot be resolved |
 | `unsupportedValue` | A mapped value is an object or array |
 | `lineTooLong` | Bytes before LF exceed `maxLineBytes` |
 | `missingLineEnding` | The final nonempty line lacks LF |

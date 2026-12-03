@@ -11,7 +11,10 @@ Future<void> main() async {
     final databasePath = '${directory.path}/inventory.sqlite';
     final rows = List.generate(
       501,
-      (index) => jsonEncode({'sku': 'SKU-$index', 'title': 'Item $index'}),
+      (index) => jsonEncode({
+        'sku': 'SKU-$index',
+        'product': {'title': 'Item $index'},
+      }),
     );
     await source.writeAsString('${rows.join('\n')}\n');
 
@@ -35,7 +38,10 @@ Future<void> main() async {
       databasePath: databasePath,
       jobId: 'inventory-v1',
       table: 'inventory',
-      columns: const {'sku': 'item_id', 'title': 'label'},
+      columns: const {'sku': 'item_id'},
+      columnPaths: const {
+        'label': ['product', 'title'],
+      },
       maxBatches: maxBatches,
       cancellationToken: cancellationToken,
       onProgress: (progress) {
