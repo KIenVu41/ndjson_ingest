@@ -88,7 +88,10 @@ jobs:
   ios:
     name: iOS Flutter (3.47.5)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
         with:
@@ -97,10 +100,68 @@ jobs:
         with:
           flutter-version: '3.47.5'
           channel: stable
-      - name: Test on an available iPhone simulator and build unsigned release
+      - name: Apply upstream iOS simulator log-stream fix
+        timeout-minutes: 4
         run: |
+          patch="$GITHUB_WORKSPACE/.github/patches/flutter-3.47.5-ios-log-stream.patch"
+          git -C "$FLUTTER_ROOT" apply --check "$patch"
+          git -C "$FLUTTER_ROOT" apply "$patch"
+          rm -f "$FLUTTER_ROOT/bin/cache/flutter_tools.snapshot" "$FLUTTER_ROOT/bin/cache/flutter_tools.stamp"
+          flutter --version
+      - name: Check patched Flutter simulator log reader
+        timeout-minutes: 2
+        run: |
+          cd "$FLUTTER_ROOT/packages/flutter_tools"
+          "$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart" test test/general.shard/ios/simulators_test.dart --reporter expanded
+      - name: Select an available iPhone simulator
+        timeout-minutes: 2
+        run: |
+          mkdir -p "$RUNNER_TEMP/ndjson-ios-logs"
+          echo "NDJSON_MOBILE_LOG_DIR=$RUNNER_TEMP/ndjson-ios-logs" >> "$GITHUB_ENV"
+          echo "NDJSON_MOBILE_WORKSPACE=$(mktemp -d "$RUNNER_TEMP/ndjson-mobile.XXXXXX")" >> "$GITHUB_ENV"
           device=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; print(next(d["udid"] for devices in json.load(sys.stdin)["devices"].values() for d in devices if d["name"].startswith("iPhone")))')
-          trap 'xcrun simctl shutdown "$device"' EXIT
-          xcrun simctl boot "$device"
-          xcrun simctl bootstatus "$device" -b
-          bash tool/check_mobile.sh ios "$device"
+          echo "IOS_DEVICE=$device" >> "$GITHUB_ENV"
+      - name: Boot iPhone simulator
+        timeout-minutes: 4
+        run: xcrun simctl bootstatus "$IOS_DEVICE" -b
+      - name: Prepare mobile test app
+        timeout-minutes: 6
+        run: bash tool/check_mobile.sh ios "$IOS_DEVICE" prepare 2>&1 | tee "$NDJSON_MOBILE_LOG_DIR/prepare.log"
+      - name: Run iOS integration test
+        timeout-minutes: 10
+        run: bash tool/check_mobile.sh ios "$IOS_DEVICE" test 2>&1 | tee "$NDJSON_MOBILE_LOG_DIR/flutter-test.log"
+      - name: Build unsigned iOS release
+        timeout-minutes: 8
+        run: bash tool/check_mobile.sh ios "$IOS_DEVICE" build 2>&1 | tee "$NDJSON_MOBILE_LOG_DIR/build.log"
+      - name: Collect iOS failure diagnostics before cleanup
+        if: ${{ failure() || cancelled() }}
+        timeout-minutes: 2
+        run: |
+          NDJSON_MOBILE_LOG_DIR="$RUNNER_TEMP/ndjson-ios-logs"
+          mkdir -p "$NDJSON_MOBILE_LOG_DIR"
+          xcrun simctl list devices --json > "$NDJSON_MOBILE_LOG_DIR/devices.json" 2>&1 || true
+          if [[ -n "${IOS_DEVICE:-}" ]]; then
+            xcrun simctl spawn "$IOS_DEVICE" log show --last 15m --style compact --predicate 'process == "Runner" OR process == "SpringBoard" OR process == "runningboardd"' > "$NDJSON_MOBILE_LOG_DIR/simulator.log" 2>&1 || true
+          fi
+      - name: Clean mobile app and simulator
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          if [[ -n "${NDJSON_MOBILE_WORKSPACE:-}" ]]; then
+            trap 'rm -rf "$NDJSON_MOBILE_WORKSPACE"' EXIT
+            if [[ -n "${IOS_DEVICE:-}" ]]; then
+              bash tool/check_mobile.sh ios "$IOS_DEVICE" cleanup || true
+            fi
+          fi
+          if [[ -n "${IOS_DEVICE:-}" ]]; then
+            xcrun simctl shutdown "$IOS_DEVICE" || true
+          fi
+      - name: Upload iOS failure diagnostics
+        if: ${{ failure() || cancelled() }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ndjson-ios-logs
+          retention-days: 3
+          if-no-files-found: ignore

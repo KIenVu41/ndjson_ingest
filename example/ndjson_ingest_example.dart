@@ -13,7 +13,7 @@ Future<void> main() async {
       501,
       (index) => jsonEncode({
         'sku': 'SKU-$index',
-        'product': {'title': 'Item $index'},
+        if (index.isEven) 'product': {'title': 'Item $index'},
       }),
     );
     await source.writeAsString('${rows.join('\n')}\n');
@@ -42,6 +42,7 @@ Future<void> main() async {
       columnPaths: const {
         'label': ['product', 'title'],
       },
+      columnDefaults: const {'label': 'Unnamed item'},
       maxBatches: maxBatches,
       cancellationToken: cancellationToken,
       onProgress: (progress) {
@@ -69,6 +70,17 @@ Future<void> main() async {
     }
 
     final resumed = await runImport();
+    final verify = sqlite3.open(databasePath);
+    try {
+      final count = verify
+          .select(
+            "SELECT count(*) AS n FROM inventory WHERE label = 'Unnamed item'",
+          )
+          .single['n'];
+      if (count != 250) throw StateError('Default values were not imported.');
+    } finally {
+      verify.close();
+    }
     print(
       'Finished with ${resumed.rows} rows (complete: ${resumed.complete}).',
     );

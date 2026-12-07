@@ -1,3 +1,17 @@
+## 0.6.0
+
+- Add `columnDefaults` for missing object keys in top-level and nested mappings.
+- Preserve explicit nulls and reject invalid containers, array bounds and
+  unsupported mapped values even when a default exists.
+- Validate and snapshot scalar defaults before starting the worker. Include
+  defaults in the mapping digest while preserving existing jobs with no defaults.
+- Extend regression tests, the resume example and mobile checks for defaults.
+- Split iOS CI into simulator boot, app preparation, integration test and release
+  build with individual time limits and short-lived failure diagnostics.
+- Backport Flutter's upstream iOS simulator log-stream readiness fix in CI only,
+  with upstream regression tests, to avoid missing the startup VM Service URL.
+- Keep runtime dependencies, Dart SDK minimum and checkpoint schema unchanged.
+
 ## 0.5.0
 
 - Add columnPaths to import nested object fields and array elements into SQLite.
