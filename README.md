@@ -25,7 +25,7 @@ application schema.
 
 ## Supported environments
 
-| Environment | Support in 0.5.0 | Verification |
+| Environment | Support in 0.6.0 | Verification |
 | --- | --- | --- |
 | Dart VM on Linux | Supported | Ubuntu CI on Dart 3.10.0 and 3.13.4 |
 | Dart VM on macOS | Supported | Local macOS arm64 checks; macOS CI configured on Dart 3.13.4 |
@@ -117,6 +117,14 @@ and synthetic databases on exit, including failures. It leaves shared Flutter,
 Gradle and package caches intact. The `.dart.txt` fixture is copied into the
 Flutter app so the Dart-only package does not need Flutter test dependencies.
 
+The iOS CI job separates simulator boot, app preparation, integration execution
+and unsigned release builds, with a time limit for each phase. Failed runs
+upload `ios-diagnostics-<attempt>` (Flutter logs and filtered simulator logs)
+for three days before automatic artifact expiry. Diagnostics are collected
+before the temporary app/project is removed and the simulator is shut down.
+This provides evidence for startup/debug-connection failures; it does not
+retry failures or turn a failed iOS check into a passing check.
+
 ## Development
 
 The repository pins Flutter 3.47.5 through FVM to provide Dart 3.13.4 for
@@ -164,7 +172,8 @@ current batch. Earlier committed batches remain available.
 
 This complete example creates a temporary source file and database, creates
 the destination table, imports one batch, then resumes the remaining rows.
-It also demonstrates cancelling a resumed invocation at its saved checkpoint.
+It also supplies defaults for missing product names and demonstrates cancelling
+a resumed invocation at its saved checkpoint.
 It deletes the temporary files in `finally`, including when an import fails.
 For production, use persistent application paths and keep the source immutable.
 
@@ -184,7 +193,7 @@ Future<void> main() async {
       501,
       (index) => jsonEncode({
         'sku': 'SKU-$index',
-        'product': {'title': 'Item $index'},
+        if (index.isEven) 'product': {'title': 'Item $index'},
       }),
     );
     await source.writeAsString('${rows.join('\n')}\n');
@@ -213,6 +222,7 @@ Future<void> main() async {
       columnPaths: const {
         'label': ['product', 'title'],
       },
+      columnDefaults: const {'label': 'Unnamed item'},
       maxBatches: maxBatches,
       cancellationToken: cancellationToken,
       onProgress: (progress) {
@@ -240,6 +250,17 @@ Future<void> main() async {
     }
 
     final resumed = await runImport();
+    final verify = sqlite3.open(databasePath);
+    try {
+      final count = verify
+          .select(
+            "SELECT count(*) AS n FROM inventory WHERE label = 'Unnamed item'",
+          )
+          .single['n'];
+      if (count != 250) throw StateError('Default values were not imported.');
+    } finally {
+      verify.close();
+    }
     print(
       'Finished with ${resumed.rows} rows (complete: ${resumed.complete}).',
     );
@@ -254,11 +275,12 @@ The output reports 500 committed rows, followed by 501 total rows. The
 From a repository checkout, run it with
 `fvm dart run example/ndjson_ingest_example.dart`.
 
-Each mapped key must be present. Supported values are strings, numbers,
+Each mapped key must be present unless its column has a default. Supported
+values are strings, numbers,
 booleans and null. Booleans bind as SQLite integers, and the destination table
 enforces its constraints. Committed batches are visible during the import.
 
-Resume requires the same source content, target table, mapping and
+Resume requires the same source content, target table, mapping, defaults and
 `mappingVersion`. Change `mappingVersion` when a schema or interpretation
 change alters what the same mapping means. An incompatible job requires a
 new job ID. Existing rows remain in the destination, so the application
@@ -298,13 +320,63 @@ await importNdjson(
 (`['a.b']` is a single key) and nonnegative integers are zero-based indices.
 Use `columns: const {}` for path-only mappings. Destination names must be
 distinct across both maps, ignoring case. A final null binds SQL NULL.
-Missing keys, wrong container types and out-of-range indices report
+Without a configured default, missing keys report `missingMappedKey`.
+Wrong container types and out-of-range indices always report
 `missingMappedKey` with the source line and byte offset. A final object or array
 reports `unsupportedValue`. Each source line still produces one row.
 
 Resume with the same mapping and source. Adding or changing paths for an
 existing top-level job requires a new job ID. Existing top-level jobs can
 resume with the same mapping after upgrading.
+
+## Defaults for missing fields
+
+Use `columnDefaults` to supply values for optional source fields. Keys are
+mapped SQLite destination column names, case-insensitive, for both `columns`
+and `columnPaths`:
+
+```dart
+await importNdjson(
+  sourcePath: sourcePath,
+  databasePath: databasePath,
+  jobId: 'catalog-v3',
+  table: 'products',
+  columns: const {'id': 'id'},
+  columnPaths: const {
+    'name': ['product', 'name'],
+    'price': ['product', 'price'],
+  },
+  columnDefaults: const {'name': 'Unnamed', 'price': null},
+);
+```
+
+For `{"id":1}` or `{"id":1,"product":{}}`, this binds `Unnamed` and SQL
+NULL. A missing object key anywhere along the path uses the configured default.
+A present final `null` remains SQL NULL, and present values such as `0`, `false`
+and an empty string are preserved. Defaults do not replace invalid data:
+
+| Source condition | Behavior |
+| --- | --- |
+| Missing object key with a configured default | Bind the default |
+| Missing object key without a default | `missingMappedKey` |
+| Null or wrong type where a parent object/array is required | `missingMappedKey` |
+| Array index outside the existing array | `missingMappedKey` |
+| Object or array at the final value | `unsupportedValue` |
+
+Default values must be strings, finite numbers, booleans or null. Booleans bind
+as 0/1. Unknown destination names, duplicate default names ignoring case, and
+invalid values are rejected before file/database I/O. The map is copied before
+the worker starts; later caller changes cannot alter the import.
+
+These are bound values, not SQLite schema DEFAULT clauses. An explicit null
+default binds SQL NULL, even if the column declares a schema default. SQLite
+constraints still apply and a failed batch rolls back with its checkpoint.
+
+Resume with identical defaults as well as the same source and mapping. Map
+entry order and default-name case do not matter. Adding, removing or changing
+a default requires a new job ID, even if all rows have the source field. An
+empty default map keeps the digest used by previous versions, so existing
+jobs without defaults can resume after upgrading.
 
 ## Progress notifications
 

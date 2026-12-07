@@ -24,7 +24,7 @@ void main() {
           for (var id = 0; id < 501; id++)
             '${jsonEncode({
               'id': id,
-              'product': {'name': 'Cà phê $id'},
+              if (id.isEven) 'product': {'name': 'Cà phê $id'},
             })}${id.isEven ? '\n' : '\r\n'}',
         ].join(),
       );
@@ -51,6 +51,7 @@ void main() {
         columnPaths: const {
           'name': ['product', 'name'],
         },
+        columnDefaults: const {'name': 'Không có tên'},
         maxBatches: maxBatches,
         cancellationToken: cancellationToken,
         onProgress: (progress) {
@@ -101,6 +102,7 @@ void main() {
           columnPaths: const {
             'name': ['product', 'name'],
           },
+          columnDefaults: const {'name': 'Không có tên'},
           onProgress: (_) => throw observerFailure,
         ),
         throwsA(same(observerFailure)),
@@ -113,7 +115,7 @@ void main() {
         expect(rows.length, 501);
         for (var id = 0; id < rows.length; id++) {
           expect(rows[id]['id'], id);
-          expect(rows[id]['name'], 'Cà phê $id');
+          expect(rows[id]['name'], id.isEven ? 'Cà phê $id' : 'Không có tên');
         }
       } finally {
         verify.close();
@@ -132,6 +134,7 @@ void main() {
           onProgress: failedSnapshots.add,
           table: 'inventory',
           columns: const {'id': 'id', 'name': 'name'},
+          columnDefaults: const {'name': 'SYNTHETIC_PRIVATE_DEFAULT'},
         ),
         throwsA(
           isA<NdjsonImportException>()
@@ -147,6 +150,7 @@ void main() {
                 'redacted',
                 allOf(
                   isNot(contains(privateValue)),
+                  isNot(contains('SYNTHETIC_PRIVATE_DEFAULT')),
                   isNot(contains(directory.path)),
                 ),
               ),

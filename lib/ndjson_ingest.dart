@@ -101,7 +101,15 @@ final class NdjsonImportException implements Exception {
 /// maps destination columns to nonempty paths of string keys and nonnegative
 /// array indices. At least one mapping is required. Mapped values
 /// must be strings, numbers, booleans, or null. Booleans are bound as 0 or 1.
-/// Every mapped key must exist in each row. SQLite enforces table constraints.
+/// SQLite enforces table constraints.
+///
+/// [columnDefaults] maps destination column names (case-insensitive) to values
+/// used only when an object key in the mapped path is absent. Explicit nulls,
+/// wrong container types and out-of-range array indices do not use defaults.
+/// Defaults must be strings, finite numbers, booleans or null. Every default
+/// must refer to a mapped column. The map is snapshotted before starting work.
+/// Defaults are bound values, independent of SQLite schema DEFAULT clauses.
+/// Changing defaults requires a new job ID; an empty map preserves old jobs.
 ///
 /// Use the same [jobId] and configuration to resume. Change [mappingVersion]
 /// when the target schema changes the meaning of imported data. [maxBatches]
@@ -137,6 +145,7 @@ Future<ImportProgress> importNdjson({
   required String table,
   required Map<String, String> columns,
   Map<String, List<Object>> columnPaths = const {},
+  Map<String, Object?> columnDefaults = const {},
   String mappingVersion = '1',
   int? maxBatches,
   int batchRows = _batchRows,
@@ -175,12 +184,31 @@ Future<ImportProgress> importNdjson({
       throw ArgumentError('Destination columns must be distinct.');
     }
   }
+  final defaults = <String, Object?>{};
+  for (final entry in columnDefaults.entries) {
+    final column = entry.key.toLowerCase();
+    final value = entry.value;
+    if (!destinations.contains(column) || defaults.containsKey(column)) {
+      throw ArgumentError(
+        'Defaults require distinct mapped destination columns.',
+      );
+    }
+    if (!(value == null ||
+        value is String ||
+        value is bool ||
+        (value is num && value.isFinite))) {
+      throw ArgumentError(
+        'Defaults require strings, finite numbers, booleans or null.',
+      );
+    }
+    defaults[column] = value;
+  }
   final tableName = table.toLowerCase();
   if (tableName == 'ndjson_import_jobs' || tableName.startsWith('sqlite_')) {
     throw ArgumentError('The destination table name is reserved.');
   }
   // Keep the original digest for jobs created with top-level mappings only.
-  final mappingDigest = columnPaths.isEmpty
+  final baseDigest = columnPaths.isEmpty
       ? _mappingDigest(table, columns, mappingVersion)
       : _digest([
           table,
@@ -188,6 +216,14 @@ Future<ImportProgress> importNdjson({
           for (final (column, path)
               in mappings.toList()..sort((a, b) => a.$1.compareTo(b.$1)))
             [column, path],
+        ]);
+  final mappingDigest = defaults.isEmpty
+      ? baseDigest
+      : _digest([
+          baseDigest,
+          'columnDefaults',
+          for (final column in defaults.keys.toList()..sort())
+            [column, defaults[column]],
         ]);
   return _observeImport(
     onProgress,
@@ -198,6 +234,7 @@ Future<ImportProgress> importNdjson({
       jobId,
       table,
       mappings,
+      defaults,
       mappingDigest,
       maxBatches,
       batchRows,
@@ -262,6 +299,7 @@ Future<ImportProgress> _startImport(
   String jobId,
   String table,
   List<(String, List<Object>)> mappings,
+  Map<String, Object?> defaults,
   String mappingDigest,
   int? maxBatches,
   int batchRows,
@@ -278,6 +316,7 @@ Future<ImportProgress> _startImport(
       jobId,
       table,
       mappings,
+      defaults,
       mappingDigest,
       maxBatches,
       batchRows,
@@ -342,6 +381,7 @@ Future<ImportProgress> _import(
   String jobId,
   String table,
   List<(String, List<Object>)> mappings,
+  Map<String, Object?> defaults,
   String mappingDigest,
   int? maxBatches,
   int batchRows,
@@ -464,7 +504,8 @@ Future<ImportProgress> _import(
           file,
           offset,
           rows + 1,
-          mappings.map((entry) => entry.$2).toList(),
+          mappings,
+          defaults,
           maxLineBytes,
           cancellationPort == null ? null : checkCancellation,
         )) {
@@ -551,7 +592,8 @@ Stream<_Line> _readLines(
   File file,
   int offset,
   int lineNumber,
-  List<List<Object>> paths,
+  List<(String, List<Object>)> mappings,
+  Map<String, Object?> defaults,
   int maxLineBytes,
   Future<void> Function()? checkCancellation,
 ) async* {
@@ -565,7 +607,13 @@ Stream<_Line> _readLines(
       _append(line, chunk, start, end, lineNumber, lineStart, maxLineBytes);
       final nextOffset = lineStart + line.length + 1;
       yield (
-        values: _decodeRow(line.takeBytes(), lineNumber, lineStart, paths),
+        values: _decodeRow(
+          line.takeBytes(),
+          lineNumber,
+          lineStart,
+          mappings,
+          defaults,
+        ),
         offset: lineStart,
         nextOffset: nextOffset,
       );
@@ -640,7 +688,8 @@ List<Object?> _decodeRow(
   Uint8List bytes,
   int lineNumber,
   int offset,
-  List<List<Object>> paths,
+  List<(String, List<Object>)> mappings,
+  Map<String, Object?> defaults,
 ) {
   final content = bytes.isNotEmpty && bytes.last == 0x0d
       ? Uint8List.sublistView(bytes, 0, bytes.length - 1)
@@ -664,7 +713,7 @@ List<Object?> _decodeRow(
     );
   }
   final values = <Object?>[];
-  for (final path in paths) {
+  for (final (column, path) in mappings) {
     Object? field = value;
     for (final part in path) {
       final container = field;
@@ -674,6 +723,11 @@ List<Object?> _decodeRow(
         field = container[part];
       } else if (part is int && container is List && part < container.length) {
         field = container[part];
+      } else if (part is String &&
+          container is Map<String, dynamic> &&
+          defaults.containsKey(column.toLowerCase())) {
+        field = defaults[column.toLowerCase()];
+        break;
       } else {
         throw NdjsonImportException._(
           code: NdjsonImportErrorCode.missingMappedKey,
