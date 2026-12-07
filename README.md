@@ -125,6 +125,13 @@ before the temporary app/project is removed and the simulator is shut down.
 This provides evidence for startup/debug-connection failures; it does not
 retry failures or turn a failed iOS check into a passing check.
 
+For Flutter 3.47.5, iOS CI also backports the simulator log-stream readiness fix
+from [Flutter PR #193142](https://github.com/flutter/flutter/pull/193142).
+The job checks patch applicability, rebuilds the Flutter tool and runs its
+simulator tests before the app integration test. This changes only the CI
+runner's disposable SDK; consumers and local SDK installations are unaffected.
+The patch must be removed when the pinned Flutter SDK includes the fix.
+
 ## Development
 
 The repository pins Flutter 3.47.5 through FVM to provide Dart 3.13.4 for

@@ -8,6 +8,8 @@
 - Extend regression tests, the resume example and mobile checks for defaults.
 - Split iOS CI into simulator boot, app preparation, integration test and release
   build with individual time limits and short-lived failure diagnostics.
+- Backport Flutter's upstream iOS simulator log-stream readiness fix in CI only,
+  with upstream regression tests, to avoid missing the startup VM Service URL.
 - Keep runtime dependencies, Dart SDK minimum and checkpoint schema unchanged.
 
 ## 0.5.0
