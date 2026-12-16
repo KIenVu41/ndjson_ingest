@@ -11,7 +11,55 @@ const _maxBatchBytes = 4 * 1024 * 1024;
 const _batchRows = 500;
 
 /// The cumulative progress stored for an import job.
+///
+/// `rows` counts committed source records, including UPSERT updates, rather than
+/// newly inserted or distinct destination rows.
 typedef ImportProgress = ({int rows, int offset, bool complete});
+
+/// Explicit destination columns for inserting or updating existing records.
+///
+/// The conflict columns must match a SQLite PRIMARY KEY or UNIQUE constraint.
+/// Both lists are snapshotted, nonempty and distinct ignoring case. Update
+/// columns cannot include conflict columns. All names must belong to the import
+/// mapping; mapping membership is checked by [importNdjson] before I/O.
+final class UpsertOptions {
+  /// Creates an immutable snapshot of the conflict and update column names.
+  UpsertOptions({
+    required Iterable<String> conflictColumns,
+    required Iterable<String> updateColumns,
+  }) : conflictColumns = List.unmodifiable(conflictColumns),
+       updateColumns = List.unmodifiable(updateColumns) {
+    Set<String> validate(List<String> columns) {
+      if (columns.isEmpty) {
+        throw ArgumentError('UPSERT column lists must not be empty.');
+      }
+      final seen = <String>{};
+      for (final column in columns) {
+        _identifier(column);
+        if (!seen.add(column.toLowerCase())) {
+          throw ArgumentError(
+            'UPSERT column lists must contain distinct names.',
+          );
+        }
+      }
+      return seen;
+    }
+
+    final conflicts = validate(this.conflictColumns);
+    final updates = validate(this.updateColumns);
+    if (updates.any(conflicts.contains)) {
+      throw ArgumentError(
+        'UPSERT update columns must not include conflict columns.',
+      );
+    }
+  }
+
+  /// Destination columns identifying the PRIMARY KEY or UNIQUE conflict target.
+  final List<String> conflictColumns;
+
+  /// Mapped destination columns overwritten with incoming values on conflict.
+  final List<String> updateColumns;
+}
 
 /// A cooperative cancellation request for one import invocation.
 ///
@@ -111,6 +159,13 @@ final class NdjsonImportException implements Exception {
 /// Defaults are bound values, independent of SQLite schema DEFAULT clauses.
 /// Changing defaults requires a new job ID; an empty map preserves old jobs.
 ///
+/// [upsert] enables insert-or-update for an explicit PRIMARY KEY/UNIQUE target.
+/// Only its update columns are overwritten, including nulls and column defaults.
+/// Input order determines the last value for repeated keys. Other constraints
+/// fail the batch. Without [upsert], the existing INSERT behavior is preserved.
+/// Null conflict keys follow SQLite uniqueness rules; use NOT NULL for identity.
+/// Configuration changes require a new job ID. Progress counts source records.
+///
 /// Use the same [jobId] and configuration to resume. Change [mappingVersion]
 /// when the target schema changes the meaning of imported data. [maxBatches]
 /// can pause the import at a committed boundary. The result is cumulative.
@@ -146,6 +201,7 @@ Future<ImportProgress> importNdjson({
   required Map<String, String> columns,
   Map<String, List<Object>> columnPaths = const {},
   Map<String, Object?> columnDefaults = const {},
+  UpsertOptions? upsert,
   String mappingVersion = '1',
   int? maxBatches,
   int batchRows = _batchRows,
@@ -184,6 +240,21 @@ Future<ImportProgress> importNdjson({
       throw ArgumentError('Destination columns must be distinct.');
     }
   }
+  UpsertOptions? normalizedUpsert;
+  if (upsert != null) {
+    final names = {
+      for (final (column, _) in mappings) column.toLowerCase(): column,
+    };
+    List<String> mappedNames(List<String> columns) => [
+      for (final name in columns)
+        names[name.toLowerCase()] ??
+            (throw ArgumentError('UPSERT columns must belong to the mapping.')),
+    ]..sort();
+    normalizedUpsert = UpsertOptions(
+      conflictColumns: mappedNames(upsert.conflictColumns),
+      updateColumns: mappedNames(upsert.updateColumns),
+    );
+  }
   final defaults = <String, Object?>{};
   for (final entry in columnDefaults.entries) {
     final column = entry.key.toLowerCase();
@@ -217,13 +288,25 @@ Future<ImportProgress> importNdjson({
               in mappings.toList()..sort((a, b) => a.$1.compareTo(b.$1)))
             [column, path],
         ]);
-  final mappingDigest = defaults.isEmpty
+  final valuesDigest = defaults.isEmpty
       ? baseDigest
       : _digest([
           baseDigest,
           'columnDefaults',
           for (final column in defaults.keys.toList()..sort())
             [column, defaults[column]],
+        ]);
+  final mappingDigest = normalizedUpsert == null
+      ? valuesDigest
+      : _digest([
+          valuesDigest,
+          'upsert',
+          normalizedUpsert.conflictColumns
+              .map((name) => name.toLowerCase())
+              .toList(),
+          normalizedUpsert.updateColumns
+              .map((name) => name.toLowerCase())
+              .toList(),
         ]);
   return _observeImport(
     onProgress,
@@ -235,6 +318,7 @@ Future<ImportProgress> importNdjson({
       table,
       mappings,
       defaults,
+      normalizedUpsert,
       mappingDigest,
       maxBatches,
       batchRows,
@@ -300,6 +384,7 @@ Future<ImportProgress> _startImport(
   String table,
   List<(String, List<Object>)> mappings,
   Map<String, Object?> defaults,
+  UpsertOptions? upsert,
   String mappingDigest,
   int? maxBatches,
   int batchRows,
@@ -317,6 +402,7 @@ Future<ImportProgress> _startImport(
       table,
       mappings,
       defaults,
+      upsert,
       mappingDigest,
       maxBatches,
       batchRows,
@@ -382,6 +468,7 @@ Future<ImportProgress> _import(
   String table,
   List<(String, List<Object>)> mappings,
   Map<String, Object?> defaults,
+  UpsertOptions? upsert,
   String mappingDigest,
   int? maxBatches,
   int batchRows,
@@ -408,9 +495,22 @@ Future<ImportProgress> _import(
     database.execute('PRAGMA foreign_keys = ON');
     final fields = mappings.map((entry) => _identifier(entry.$1)).join(', ');
     final parameters = List.filled(mappings.length, '?').join(', ');
-    final insert = database.prepare(
-      'INSERT INTO ${_identifier(table)} ($fields) VALUES ($parameters)',
-    );
+    var sql =
+        'INSERT INTO ${_identifier(table)} ($fields) VALUES ($parameters)';
+    if (upsert != null) {
+      final conflict = upsert.conflictColumns.map(_identifier).join(', ');
+      final updates = upsert.updateColumns
+          .map((column) {
+            final name = _identifier(column);
+            return '$name = excluded.$name';
+          })
+          .join(', ');
+      // Override schema-level IGNORE/REPLACE to preserve batch failure semantics.
+      sql =
+          'INSERT OR ABORT INTO ${_identifier(table)} ($fields) VALUES ($parameters) '
+          'ON CONFLICT ($conflict) DO UPDATE SET $updates';
+    }
+    final insert = database.prepare(sql);
     try {
       final saved = _openJob(database, jobId, digest, mappingDigest);
       if (saved['source_sha256'] != digest) {

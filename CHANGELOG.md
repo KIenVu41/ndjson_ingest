@@ -1,3 +1,16 @@
+## 0.7.0
+
+- Add immutable `UpsertOptions` for explicit conflict and update destination
+  columns, including composite keys and nested/default value mappings.
+- Insert new rows or update only selected columns, preserving source order and
+  counting committed source records in progress snapshots.
+- Include UPSERT settings in the mapping digest while preserving existing
+  checkpoints when UPSERT is omitted.
+- Abort and roll back a batch on other constraint failures, retaining safe
+  error codes and source positions without SQL or payload details.
+- Extend tests, the resume example and mobile checks for UPSERT and rollback.
+- Keep dependencies, Dart SDK minimum and checkpoint schema unchanged.
+
 ## 0.6.0
 
 - Add `columnDefaults` for missing object keys in top-level and nested mappings.

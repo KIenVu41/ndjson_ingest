@@ -26,6 +26,10 @@ Future<void> main() async {
           label TEXT NOT NULL
         )
       ''');
+      database.execute('INSERT INTO inventory (item_id, label) VALUES (?, ?)', [
+        'SKU-0',
+        'Existing item',
+      ]);
     } finally {
       database.close();
     }
@@ -36,13 +40,17 @@ Future<void> main() async {
     }) => importNdjson(
       sourcePath: source.path,
       databasePath: databasePath,
-      jobId: 'inventory-v1',
+      jobId: 'inventory-v2',
       table: 'inventory',
       columns: const {'sku': 'item_id'},
       columnPaths: const {
         'label': ['product', 'title'],
       },
       columnDefaults: const {'label': 'Unnamed item'},
+      upsert: UpsertOptions(
+        conflictColumns: ['item_id'],
+        updateColumns: ['label'],
+      ),
       maxBatches: maxBatches,
       cancellationToken: cancellationToken,
       onProgress: (progress) {
@@ -78,6 +86,16 @@ Future<void> main() async {
           )
           .single['n'];
       if (count != 250) throw StateError('Default values were not imported.');
+      final total = verify
+          .select('SELECT count(*) AS n FROM inventory')
+          .single['n'];
+      final label = verify.select(
+        'SELECT label FROM inventory WHERE item_id = ?',
+        ['SKU-0'],
+      ).single['label'];
+      if (total != 501 || label != 'Item 0') {
+        throw StateError('UPSERT verification failed.');
+      }
     } finally {
       verify.close();
     }

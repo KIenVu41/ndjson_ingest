@@ -25,7 +25,7 @@ application schema.
 
 ## Supported environments
 
-| Environment | Support in 0.6.0 | Verification |
+| Environment | Support in 0.7.0 | Verification |
 | --- | --- | --- |
 | Dart VM on Linux | Supported | Ubuntu CI on Dart 3.10.0 and 3.13.4 |
 | Dart VM on macOS | Supported | Local macOS arm64 checks; macOS CI configured on Dart 3.13.4 |
@@ -178,7 +178,8 @@ current batch. Earlier committed batches remain available.
 ## Import into your own table
 
 This complete example creates a temporary source file and database, creates
-the destination table, imports one batch, then resumes the remaining rows.
+the destination table with an existing product, imports one batch, then resumes
+the remaining rows using UPSERT.
 It also supplies defaults for missing product names and demonstrates cancelling
 a resumed invocation at its saved checkpoint.
 It deletes the temporary files in `finally`, including when an import fails.
@@ -213,6 +214,10 @@ Future<void> main() async {
           label TEXT NOT NULL
         )
       ''');
+      database.execute('INSERT INTO inventory (item_id, label) VALUES (?, ?)', [
+        'SKU-0',
+        'Existing item',
+      ]);
     } finally {
       database.close();
     }
@@ -223,13 +228,17 @@ Future<void> main() async {
     }) => importNdjson(
       sourcePath: source.path,
       databasePath: databasePath,
-      jobId: 'inventory-v1',
+      jobId: 'inventory-v2',
       table: 'inventory',
       columns: const {'sku': 'item_id'},
       columnPaths: const {
         'label': ['product', 'title'],
       },
       columnDefaults: const {'label': 'Unnamed item'},
+      upsert: UpsertOptions(
+        conflictColumns: ['item_id'],
+        updateColumns: ['label'],
+      ),
       maxBatches: maxBatches,
       cancellationToken: cancellationToken,
       onProgress: (progress) {
@@ -265,6 +274,16 @@ Future<void> main() async {
           )
           .single['n'];
       if (count != 250) throw StateError('Default values were not imported.');
+      final total = verify
+          .select('SELECT count(*) AS n FROM inventory')
+          .single['n'];
+      final label = verify.select(
+        'SELECT label FROM inventory WHERE item_id = ?',
+        ['SKU-0'],
+      ).single['label'];
+      if (total != 501 || label != 'Item 0') {
+        throw StateError('UPSERT verification failed.');
+      }
     } finally {
       verify.close();
     }
@@ -277,7 +296,8 @@ Future<void> main() async {
 }
 ```
 
-The output reports 500 committed rows, followed by 501 total rows. The
+The output reports 500 committed source rows, followed by 501 total source
+rows. One existing product is updated and 500 products are inserted. The
 [runnable example](example/ndjson_ingest_example.dart) contains the same code.
 From a repository checkout, run it with
 `fvm dart run example/ndjson_ingest_example.dart`.
@@ -287,11 +307,11 @@ values are strings, numbers,
 booleans and null. Booleans bind as SQLite integers, and the destination table
 enforces its constraints. Committed batches are visible during the import.
 
-Resume requires the same source content, target table, mapping, defaults and
-`mappingVersion`. Change `mappingVersion` when a schema or interpretation
+Resume requires the same source content, target table, mapping, defaults, UPSERT
+settings and `mappingVersion`. Change `mappingVersion` when a schema or interpretation
 change alters what the same mapping means. An incompatible job requires a
-new job ID. Existing rows remain in the destination, so the application
-must decide how to handle them before importing again.
+new job ID. Existing rows remain in the destination. Without UPSERT, the
+application must decide how to handle them before importing again.
 
 The defaults are `batchRows: 500`, `maxBatchBytes: 4 * 1024 * 1024`, and
 `maxLineBytes: 256 * 1024`. Pass these named arguments to `importNdjson` to
@@ -384,6 +404,75 @@ entry order and default-name case do not matter. Adding, removing or changing
 a default requires a new job ID, even if all rows have the source field. An
 empty default map keeps the digest used by previous versions, so existing
 jobs without defaults can resume after upgrading.
+
+## Insert or update existing records
+
+Set `upsert` to import a new dataset into a table that already contains records.
+Use a new job ID for each new immutable source file:
+
+```dart
+await importNdjson(
+  sourcePath: sourcePath,
+  databasePath: databasePath,
+  jobId: 'catalog-december',
+  table: 'products',
+  columns: const {'id': 'id', 'name': 'name', 'price': 'price'},
+  upsert: UpsertOptions(
+    conflictColumns: ['id'],
+    updateColumns: ['name', 'price'],
+  ),
+);
+```
+
+Both lists name mapped SQLite destination columns, case-insensitive, rather
+than JSON source keys. Each list must be nonempty and contain distinct names;
+update columns cannot include conflict columns. The options snapshot the input
+iterables and expose immutable lists. Unknown mapped names fail before I/O.
+
+The conflict columns must match an existing PRIMARY KEY or UNIQUE constraint
+or ordinary unique index. Composite keys are supported. Partial/expression
+index targets and virtual tables are outside this API's scope. SQLite verifies
+the target when preparing the statement; an invalid target produces a sanitized
+`NdjsonImportException` with no source line because no row has been processed.
+
+| Incoming record | Behavior |
+| --- | --- |
+| No matching conflict key | Insert the mapped values |
+| Existing conflict key | Update only `updateColumns` |
+| Mapped column not selected for update | Preserve its existing value on conflict |
+| Final null or configured default in an update column | Overwrite with that value |
+| Another constraint fails | Roll back the current batch and its checkpoint |
+
+All mapped fields are still decoded and validated, including those outside
+`updateColumns`. SQLite checks the proposed insert's constraints too; UPSERT
+is not a partial-field patch operation. Columns absent from the mapping are
+omitted from INSERT and keep their schema defaults for new rows.
+
+The importer uses `INSERT OR ABORT ... ON CONFLICT (...) DO UPDATE`, with bound
+values and quoted column identifiers. Other constraint violations remain errors
+even if the schema declares IGNORE or REPLACE. This avoids implicit replacement
+of existing rows. Application triggers still follow SQLite's trigger semantics.
+
+Records run in source order. Repeated keys can update the same row more than
+once; the last successfully committed incoming value wins for selected columns.
+There is no timestamp comparison or automatic stale-data detection. Nullable
+UNIQUE keys follow SQLite semantics: nulls do not match existing nulls. Declare
+identity columns NOT NULL if null must not create additional records.
+
+`ImportProgress.rows` counts committed source records, including updates and
+records that write identical values. It is not the number of inserted rows,
+distinct destination rows, or affected rows reported by SQLite.
+
+Resume requires identical UPSERT settings. Column-list order and name case do
+not matter. Enabling, disabling or changing UPSERT on an existing job requires
+a new job ID. Without UPSERT, the previous INSERT behavior and mapping digest
+are preserved, including jobs using paths and defaults. Batch limits may still
+change on resume. Data changes and checkpoints commit together; cancellation
+and error progress report the last committed source boundary.
+
+UPSERT does not remove records absent from the source. Different job IDs have
+independent checkpoints; coordinating multiple datasets or concurrent jobs
+that update the same rows remains the application's responsibility.
 
 ## Progress notifications
 
