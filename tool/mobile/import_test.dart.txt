@@ -33,6 +33,10 @@ void main() {
         database.execute(
           'CREATE TABLE inventory (id INTEGER PRIMARY KEY, name TEXT NOT NULL)',
         );
+        database.execute('INSERT INTO inventory VALUES (?, ?)', [
+          0,
+          'Existing item',
+        ]);
       } finally {
         database.close();
       }
@@ -52,6 +56,7 @@ void main() {
           'name': ['product', 'name'],
         },
         columnDefaults: const {'name': 'Không có tên'},
+        upsert: UpsertOptions(conflictColumns: ['id'], updateColumns: ['name']),
         maxBatches: maxBatches,
         cancellationToken: cancellationToken,
         onProgress: (progress) {
@@ -103,6 +108,10 @@ void main() {
             'name': ['product', 'name'],
           },
           columnDefaults: const {'name': 'Không có tên'},
+          upsert: UpsertOptions(
+            conflictColumns: ['id'],
+            updateColumns: ['name'],
+          ),
           onProgress: (_) => throw observerFailure,
         ),
         throwsA(same(observerFailure)),
@@ -121,7 +130,30 @@ void main() {
         verify.close();
       }
 
-      const valid = '{"id":1,"name":"valid"}\n';
+      final constraint = File('${directory.path}/constraint.ndjson');
+      await constraint.writeAsString(
+        '{"id":0,"name":"pending update"}\n{"id":600,"name":null}\n',
+      );
+      await expectLater(
+        importNdjson(
+          sourcePath: constraint.path,
+          databasePath: target,
+          jobId: 'upsert-constraint',
+          table: 'inventory',
+          columns: const {'id': 'id', 'name': 'name'},
+          upsert: UpsertOptions(
+            conflictColumns: ['id'],
+            updateColumns: ['name'],
+          ),
+          batchRows: 2,
+        ),
+        throwsA(
+          isA<NdjsonImportException>()
+              .having((e) => e.code, 'code', NdjsonImportErrorCode.sqlite)
+              .having((e) => e.line, 'line', 2),
+        ),
+      );
+      const valid = '{"id":0,"name":"pending update"}\n';
       const privateValue = 'SYNTHETIC_PRIVATE_MOBILE_VALUE';
       final invalid = File('${directory.path}/invalid.ndjson');
       await invalid.writeAsString('$valid{"id":2,"name":["$privateValue"]}\n');
@@ -135,6 +167,11 @@ void main() {
           table: 'inventory',
           columns: const {'id': 'id', 'name': 'name'},
           columnDefaults: const {'name': 'SYNTHETIC_PRIVATE_DEFAULT'},
+          upsert: UpsertOptions(
+            conflictColumns: ['id'],
+            updateColumns: ['name'],
+          ),
+          batchRows: 2,
         ),
         throwsA(
           isA<NdjsonImportException>()
@@ -159,6 +196,12 @@ void main() {
       expect(failedSnapshots.last, (rows: 0, offset: 0, complete: false));
       final afterFailure = sqlite3.open(target);
       try {
+        expect(
+          afterFailure
+              .select('SELECT name FROM inventory WHERE id = 0')
+              .single['name'],
+          'Cà phê 0',
+        );
         expect(
           afterFailure
               .select('SELECT count(*) AS n FROM inventory')
